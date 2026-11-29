@@ -117,9 +117,12 @@ def test_preview_does_not_consume_entry_and_same_browser_can_reopen(tmp_path):
             page=c.get(link,follow_redirects=False)
             assert page.status_code==200
             assert '打开本次查询' in page.text
+            # The browser must retain its Origin on the confirmation form POST.
+            assert page.headers['referrer-policy']=='same-origin'
         with app.state.db() as db: assert db.execute('SELECT used FROM handoffs').fetchone()[0]==0
         assert c.get('/api/claims').status_code==401
-        result=c.post(link,follow_redirects=False)
+        assert c.post(link,headers={'Origin':'https://evil.test'},follow_redirects=False).status_code==403
+        result=c.post(link,headers={'Origin':'https://shop.example.com'},follow_redirects=False)
         assert result.status_code==303
         assert c.get(link,follow_redirects=False).status_code==303
     with TestClient(app,base_url='https://shop.example.com') as other:

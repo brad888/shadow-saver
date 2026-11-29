@@ -68,18 +68,20 @@ def create_mobile_app(settings=None, config=None, provider=None):
                 from fastapi.responses import JSONResponse
                 return JSONResponse({'detail':'操作太频繁，请一分钟后再试'},status_code=429,headers={'Retry-After':'60'})
         response=await call_next(request)
-        response.headers['Referrer-Policy']='no-referrer'
+        response.headers.setdefault('Referrer-Policy','no-referrer')
         return response
 
     def entry_page(message, token=None, status=200):
         form=(f'<form method="post" action="/open/{escape(token,quote=True)}"><button>打开本次查询</button></form>' if token else '')
+        # A no-referrer policy would make the form POST send Origin: null.
+        headers={'Referrer-Policy':'same-origin'} if token else None
         return HTMLResponse(f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1"><title>影省狸 · 查询入口</title>
         <style>body{{font:17px/1.7 system-ui,sans-serif;color:#17362d;background:#f4f5ef;margin:0;padding:24px}}
         main{{max-width:520px;margin:12vh auto;background:white;border-radius:20px;padding:28px}}h1{{font-size:25px}}
         button{{font:inherit;background:#166549;color:white;border:0;border-radius:10px;padding:13px 24px;cursor:pointer}}</style>
         </head><body><main><h1>影省狸 · 商品查询</h1><p>{escape(message)}</p>{form}
-        <p>请在微信里操作，不要转发查询入口。</p></main></body></html>''',status_code=status)
+        <p>请在微信里操作，不要转发查询入口。</p></main></body></html>''',status_code=status,headers=headers)
 
     def entry_state(token,request):
         with db() as c:
