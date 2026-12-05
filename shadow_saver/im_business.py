@@ -42,5 +42,5 @@ class ShoppingMessages:
         if incoming.input_type=='image':
             return '识图暂未开放，请发商品链接，或品牌、型号和规格，例如：索尼 WH-1000XM5 深夜蓝。'
         entry=self.shopping_entry(incoming)
-        return (f'点击查询商品优惠：\n{settings.public_base_url}{entry}\n'
-                '首次打开后请点“打开本次查询”，在收到回复后15分钟内完成登录。同一浏览器登录后可重复打开，请勿转发。优惠以平台结算页为准，返利需佣金结算后人工核实。')
+        return (f'打开查看商品优惠\n{settings.public_base_url}{entry}\n'
+                '首次打开请在15分钟内确认，链接请勿转发。')

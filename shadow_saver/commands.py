@@ -28,14 +28,13 @@ class ChatCommands:
         content=incoming.input_value.strip()
         owner=self.resolve_owner(incoming)
         if content in {'帮助','菜单','你好'}:
-            query=('发商品分享链接：直接查询转链。' if self.direct_enabled else
-                   '原始分享链接直接转链暂未开放，正在等待解析接口免费额度。')
-            return ('影省狸使用帮助\n'+query+'\n'
-                    '返利规则：查看核账与返款说明。\n'
+            query=('发商品分享链接，直接获取推广链接。' if self.direct_enabled else
+                   '发商品链接或商品名，打开回复里的链接查看候选优惠。')
+            return (query+'\n'
+                    '下单后在查询页登记，或发送以下任一指令。\n'
                     '登记订单 京东 123456789012\n'
                     '登记订单 淘宝 123456789012\n'
-                    '我的订单：查看最近5笔登记和处理状态。\n'
-                    '登记不代表已匹配推广订单；返款须实际佣金结算后人工核实。')
+                    '发「我的订单」查进度，发「返利规则」看说明。')
         if content in {'返利规则','返利说明'}:
             return ('返利规则\n'
                     '1. 优惠券按购物平台规则领取和使用，实付以结算页为准。\n'

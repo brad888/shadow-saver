@@ -53,6 +53,17 @@ def test_expired_entry_and_image_explanation(tmp_path):
         assert c.get(link).status_code==410
 
 
+def test_shopping_reply_gives_one_clear_next_step(tmp_path):
+    app=create_mobile_app(config(tmp_path),config={})
+    with TestClient(app,base_url='https://shop.example.com') as c:
+        reply=send(c,content='抽纸')
+        assert reply.splitlines()[0]=='打开查看商品优惠'
+        assert reply.splitlines()[1].startswith('https://shop.example.com/open/')
+        assert len(reply.splitlines())==3
+        assert '15分钟' in reply and '请勿转发' in reply
+        assert '发商品链接或商品名' in send(c,msgid='help',content='帮助')
+
+
 def test_public_rate_limit_and_origin_enforcement(tmp_path):
     app=create_mobile_app(config(tmp_path),config={'HAODANKU_API_KEY':'test'})
     with TestClient(app,base_url='https://shop.example.com') as c:
