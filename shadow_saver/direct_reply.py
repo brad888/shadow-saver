@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import hmac
+import html
 import json
 import re
 import time
@@ -88,7 +89,7 @@ class DirectReplyService:
         content=incoming.input_value.strip()
         if len(content)>2000: return '内容太长，只发一条链接就行。'
         urls=re.findall(r'https?://[^\s<>]+',content)
-        platform=None; keyword=''
+        platform=None; keyword=''; search_query=None; budget=4.0
         if urls:
             if len(urls)>1: return '一次发一条就行。'
             try: platform=platform_from_host((urlparse(urls[0]).hostname or '').lower())
@@ -106,7 +107,13 @@ class DirectReplyService:
         # Turning a shared link into a promotable link needs the separate V3 credentials; a plain
         # product name only needs the search API, so it works before those are configured.
         if not keyword and not all(self.config.get(k) for k in ('HAODANKU_V3_APP_ID','HAODANKU_V3_APP_SECRET')):
-            return '链接解析暂未开通，可以先发商品名给我。'
+            if platform != 'jd':
+                return '淘宝链接暂未开通解析，把商品名发我，我帮你查同款最低价。'
+            # A JD share link opens without any credential: follow the redirect, read the listing
+            # title, then reuse the same cross-platform comparison as a typed product name.
+            try: keyword=await asyncio.wait_for(self._link_title(content),timeout=1.6)
+            except Exception: return '这个链接打不开，把商品名发我。'
+            search_query=query_for(keyword); budget=2.8
         owner=hmac.new(self.secret.encode(),incoming.from_user.encode(),hashlib.sha256).hexdigest()
         key=hashlib.sha256((owner+':'+incoming.msg_id).encode()).hexdigest();now=int(time.time())
         with self.db() as c:
@@ -121,7 +128,7 @@ class DirectReplyService:
             if not created: return '这条链接正在处理，请稍后再试。'
         try:
             if keyword:
-                reply=await asyncio.wait_for(self._by_name(keyword),timeout=4.0)
+                reply=await asyncio.wait_for(self._by_name(keyword,search_query),timeout=budget)
             else:
                 result=await asyncio.wait_for(self.converter.convert(content,platform),timeout=self.timeout)
                 item=self._item(result)
@@ -146,12 +153,46 @@ class DirectReplyService:
                 'coupon':cents(coupon) if usable else '0.00','url':result['url'],
                 'token':result.get('token') or '','tier':''}
 
-    async def _by_name(self, keyword):
+    @staticmethod
+    async def _link_title(url):
+        """Read the product title behind a JD share link without any promoter credential.
+
+        u.jd.com serves a small redirect shell whose own title is a generic storefront, so the
+        chain is followed to the item page and the title is read from the mobile item page.
+        """
+        desktop = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+                   '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+        mobile = ('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 '
+                  '(KHTML, like Gecko) Mobile/15E148')
+        sku = re.search(r'/(?:product/)?(\d{8,})\.html', url)
+        async with httpx.AsyncClient(timeout=2.0, follow_redirects=True) as client:
+            if not sku:
+                response = await client.get(url, headers={'User-Agent': desktop})
+                sku = re.search(r'/(?:product/)?(\d{8,})\.html', str(response.url))
+                if not sku:
+                    # The shell page is JS driven; its jda link is the real hop.
+                    jump = re.search(r'https://u\.jd\.com/jda\?[^"\'\s<>]+', response.text)
+                    if not jump:
+                        raise ValueError('share link does not lead to an item')
+                    response = await client.get(html.unescape(jump.group(0)), headers={'User-Agent': desktop})
+                    sku = re.search(r'/(?:product/)?(\d{8,})\.html', str(response.url))
+            if not sku:
+                raise ValueError('no item id behind the share link')
+            page = await client.get(f'https://item.m.jd.com/product/{sku.group(1)}.html',
+                                    headers={'User-Agent': mobile})
+        title = re.search(r'<title>(.*?)</title>', page.text, re.S)
+        title = re.split(r'【图片|【价格|[-_]京东', title.group(1))[0].strip() if title else ''
+        # Anti-bot shells carry a storefront title instead of a product name.
+        if len(title) < 6 or any(word in title for word in ('商城', '登录', '安全验证', '访问受限')):
+            raise ValueError('item page did not return a product title')
+        return title[:100]
+
+    async def _by_name(self, keyword, query=None):
         """No link available: search both platforms and answer with the cheapest same offer."""
         if not self.provider:
             raise LookupError('search is not configured')
         # What the user typed is already a search intent; only shorten it when it is a whole title.
-        query = keyword.strip()[:24]
+        query = (query or keyword).strip()[:24]
         async with httpx.AsyncClient(timeout=1.4, headers={'User-Agent': 'Mozilla/5.0'}) as client:
             got = await asyncio.gather(
                 self.provider.search(client, query, '淘宝', keep_unpayable=True),
