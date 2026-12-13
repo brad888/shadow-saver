@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .pilot import cents, money, validate_url
+from .offers import TIER_ORDER, format_offer_message, matches_keyword, query_for, same_offer
+from .pilot import Provider, cents, money, validate_url
 from .wechat import platform_from_host
 
 
@@ -70,9 +71,12 @@ class ClipboardClient:
 
 
 class DirectReplyService:
-    def __init__(self,config,db,identity_secret,converter=None,timeout_seconds=3.2):
+    def __init__(self,config,db,identity_secret,converter=None,timeout_seconds=2.6,provider=None):
         self.config=config;self.db=db;self.secret=identity_secret
-        self.converter=converter or ClipboardClient(config);self.timeout=timeout_seconds
+        self.converter=converter or ClipboardClient(config)
+        # Comparison is best effort and must never delay the reply past the WeChat window.
+        self.provider=provider if provider is not None else (Provider(config) if config.get('HAODANKU_API_KEY') else None)
+        self.timeout=timeout_seconds
         with db() as c:
             c.executescript('''CREATE TABLE IF NOT EXISTS direct_replies (
               id TEXT PRIMARY KEY,owner TEXT NOT NULL,reply TEXT,created INTEGER NOT NULL);
@@ -80,25 +84,29 @@ class DirectReplyService:
               owner TEXT,window INTEGER,count INTEGER,PRIMARY KEY(owner,window));''')
 
     async def reply(self,incoming):
-        if incoming.input_type=='image': return '识图暂未开放，请发送淘宝或京东商品分享链接。'
+        if incoming.input_type=='image': return '发我商品链接或商品名，我帮你找同款最低价。'
         content=incoming.input_value.strip()
-        if len(content)>2000: return '分享内容太长，请仅发送一条商品链接。'
+        if len(content)>2000: return '内容太长，只发一条链接就行。'
         urls=re.findall(r'https?://[^\s<>]+',content)
-        platform=None
+        platform=None; keyword=''
         if urls:
-            if len(urls)>1: return '请每次只发送一条商品分享链接。'
+            if len(urls)>1: return '一次发一条就行。'
             try: platform=platform_from_host((urlparse(urls[0]).hostname or '').lower())
-            except ValueError: return '商品链接格式不正确，请重新复制分享链接。'
-            if platform not in {'taobao','jd'}: return '目前仅支持淘宝和京东商品分享链接。'
+            except ValueError: return '这条链接没认出来，重新复制一次。'
+            if platform not in {'taobao','jd'}: return '目前只支持淘宝和京东。'
             try:
                 for url in urls: validate_url(url.rstrip('，。；）】'))
-            except ValueError: return '请发送淘宝或京东的 HTTPS 商品分享链接。'
+            except ValueError: return '这条链接没认出来，重新复制一次。'
         elif any(mark in content for mark in ('￥','¥','₴','£')):
             platform='taobao'
-        else: return '请直接发淘宝或京东商品分享链接，我会在聊天里回复可用的推广链接／淘口令。'
-        # Live access is opt-in and requires the separate V3 credentials.
-        if not all(self.config.get(k) for k in ('HAODANKU_V3_APP_ID','HAODANKU_V3_APP_SECRET')):
-            return '这类分享链接暂未开通解析转链，当前无法生成有效推广链接，请稍后再试。'
+        elif len(content)>=2 and re.search(r'[\u4e00-\u9fa5A-Za-z]',content):
+            # No link, no token: treat the message as a product name and compare by search.
+            keyword=content
+        else: return '发淘宝或京东的商品链接，或者直接发商品名。'
+        # Turning a shared link into a promotable link needs the separate V3 credentials; a plain
+        # product name only needs the search API, so it works before those are configured.
+        if not keyword and not all(self.config.get(k) for k in ('HAODANKU_V3_APP_ID','HAODANKU_V3_APP_SECRET')):
+            return '链接解析暂未开通，可以先发商品名给我。'
         owner=hmac.new(self.secret.encode(),incoming.from_user.encode(),hashlib.sha256).hexdigest()
         key=hashlib.sha256((owner+':'+incoming.msg_id).encode()).hexdigest();now=int(time.time())
         with self.db() as c:
@@ -112,23 +120,96 @@ class DirectReplyService:
             created=c.execute('INSERT OR IGNORE INTO direct_replies VALUES (?,?,NULL,?)',(key,owner,now)).rowcount
             if not created: return '这条链接正在处理，请稍后再试。'
         try:
-            result=await asyncio.wait_for(self.converter.convert(content,platform),timeout=self.timeout)
-            reply=self.format_reply(result)
-        except (TimeoutError,asyncio.TimeoutError): reply='这次转链超时，暂未生成可用链接，请稍后重新发送商品链接。'
-        except Exception: reply='暂时无法为这条商品链接生成有效推广链接，请确认商品可推广或稍后重试。'
+            if keyword:
+                reply=await asyncio.wait_for(self._by_name(keyword),timeout=4.0)
+            else:
+                result=await asyncio.wait_for(self.converter.convert(content,platform),timeout=self.timeout)
+                item=self._item(result)
+                other=None
+                if self.provider:
+                    # A slow comparison degrades to "no comparison", never to an error reply.
+                    try: item,other=await asyncio.wait_for(self._enrich(item),timeout=2.2)
+                    except Exception: other=None
+                reply=format_offer_message(item,other)
+        except (TimeoutError,asyncio.TimeoutError): reply='这次没查完，再发一次。'
+        except Exception: reply='这条没查到，换个链接或商品名试试。'
         with self.db() as c: c.execute('UPDATE direct_replies SET reply=? WHERE id=?',(reply,key))
         return reply
 
     @staticmethod
-    def format_reply(result):
-        lines=[result['title']]
+    def _item(result):
         price=money(result.get('price')); coupon=money(result.get('coupon_money'))
-        start=money(result.get('coupon_start'));end=money(result.get('coupon_end')); now=money(time.time())
-        if price>0 and not (coupon>0 and (start>now or (end>0 and end<now))):
-            lines.append('接口参考价 ¥'+cents(price)+'，以平台结算页为准。')
-        lines+=['领券／购买：',result['url']]
-        if result.get('token'): lines+=['复制淘口令后打开淘宝：',result['token']]
-        lines+=['推广链接可能产生佣金；返利为实际可分配佣金的20%，佣金结算后人工核账。']
-        reply='\n'.join(lines)
-        if len(reply.encode('utf-8'))>2000: raise ValueError('Reply too long')
-        return reply
+        start=money(result.get('coupon_start')); end=money(result.get('coupon_end')); now=money(time.time())
+        usable=price>0 and not (coupon>0 and (start>now or (end>0 and end<now)))
+        return {'platform':'淘宝' if result['platform']=='taobao' else '京东',
+                'title':result['title'],'price':cents(price) if usable else '0.00',
+                'coupon':cents(coupon) if usable else '0.00','url':result['url'],
+                'token':result.get('token') or '','tier':''}
+
+    async def _by_name(self, keyword):
+        """No link available: search both platforms and answer with the cheapest same offer."""
+        if not self.provider:
+            raise LookupError('search is not configured')
+        # What the user typed is already a search intent; only shorten it when it is a whole title.
+        query = keyword.strip()[:24]
+        async with httpx.AsyncClient(timeout=1.4, headers={'User-Agent': 'Mozilla/5.0'}) as client:
+            got = await asyncio.gather(
+                self.provider.search(client, query, '淘宝', keep_unpayable=True),
+                self.provider.search(client, query, '京东', keep_unpayable=True),
+                return_exceptions=True)
+
+            def cheapest(rows):
+                if isinstance(rows, Exception):
+                    return None
+                # The user's own words are the constraint: without it the cheapest row is noise.
+                priced = [r for r in rows if r.get('price') and matches_keyword(keyword, r['title'])]
+                return min(priced, key=lambda r: (money(r['price']), -TIER_ORDER.get(r.get('tier') or '', 0))) if priced else None
+
+            pool = [row for row in (cheapest(got[0]), cheapest(got[1])) if row]
+            if not pool:
+                return '没找到这个商品，发个链接或换个说法。'
+            best = min(pool, key=lambda r: (money(r['price']), -TIER_ORDER.get(r.get('tier') or '', 0)))
+            runner = next((row for row in pool if row is not best), None)
+            if runner and not same_offer(best['title'], runner['title']):
+                runner = None
+            url, token = await asyncio.wait_for(self.provider.convert(client, best, 'name'), timeout=1.8)
+            return format_offer_message({**best, 'url': url, 'token': token}, runner)
+
+    async def _enrich(self, item):
+        """Fill price and shop tier from the offer library, and price the same item elsewhere.
+
+        The clipboard API only turns a share into a promotable link; price and shop grade have to
+        come from search. Both platforms are queried in parallel so the reply stays inside the
+        five second WeChat window.
+        """
+        rival = '京东' if item['platform'] == '淘宝' else '淘宝'
+        keyword = query_for(item['title'])
+        async with httpx.AsyncClient(timeout=1.2, headers={'User-Agent': 'Mozilla/5.0'}) as client:
+            got = await asyncio.gather(
+                self.provider.search(client, keyword, item['platform'], keep_unpayable=True),
+                self.provider.search(client, keyword, rival, keep_unpayable=True),
+                return_exceptions=True)
+
+            def pick(rows):
+                if isinstance(rows, Exception):
+                    return None
+                same = [r for r in rows if r.get('price') and same_offer(item['title'], r['title'])]
+                # Cheapest wins; on a tie the safer shop wins.
+                return min(same, key=lambda r: (money(r['price']), -TIER_ORDER.get(r.get('tier') or '', 0))) if same else None
+
+            mine, theirs = pick(got[0]), pick(got[1])
+            pool = [row for row in (mine, theirs) if row]
+            if not pool:
+                return item, None
+            best = min(pool, key=lambda r: (money(r['price']), -TIER_ORDER.get(r.get('tier') or '', 0)))
+            runner_up = next((row for row in pool if row is not best), None)
+            # Keep the user's own link only when it really is the cheapest listing; otherwise the
+            # price shown would not match the page the link opens.
+            if best is mine and item.get('url') and money(mine['price']) == money(item.get('price')):
+                return {**item, 'price': mine['price'], 'coupon': mine['coupon'] or item.get('coupon') or '0.00',
+                        'tier': mine['tier'], 'shop': mine['shop']}, runner_up
+            try:
+                url, token = await asyncio.wait_for(self.provider.convert(client, best, 'cmp'), timeout=1.4)
+            except Exception:
+                return item, None
+            return {**best, 'url': url, 'token': token}, runner_up

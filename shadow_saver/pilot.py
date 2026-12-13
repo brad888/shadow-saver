@@ -17,6 +17,8 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .offers import shop_tier
+
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_HOSTS = ('jd.com', 'taobao.com', 'tmall.com', 'tb.cn', '3.cn')
 PROMO_HOSTS = SOURCE_HOSTS + ('click.taobao.com',)
@@ -57,7 +59,7 @@ def normalize(row, platform):
             'coupon':cents(coupon),'condition':condition[:300], 'conditional':conditional,
             'unavailable':unavailable,'rebate':cents(commission*Decimal('.20')) if not unavailable else '0.00',
             'commission':cents(commission),'coupon_url':str(row.get('couponurl') or '') if not unavailable else '',
-            'unpayable':unpayable}
+            'unpayable':unpayable,'tier':shop_tier(row,platform)}
 
 
 class TitleParser(HTMLParser):
@@ -84,7 +86,10 @@ async def resolve_title(client,url):
             parser=TitleParser(); parser.feed(content.decode('utf-8','replace'))
             title=''.join(parser.parts)
             title=re.split(r'【图片|【价格|[-_]京东| - 天猫| - 淘宝',title)[0].strip()
-            if not title or any(s in title for s in ('登录','安全验证','访问受限')): break
+            # Anti-bot shells return a generic page title; treat it as a failure, not a product name.
+            if not title or len(title)<4 or title in ('淘宝网','天猫','京东','京东商城') or any(
+                    s in title for s in ('登录','安全验证','访问受限','商品详情页','页面不存在')):
+                break
             return title[:100]
     raise ValueError('未能读取商品名称，请在下方补充品牌、型号和规格')
 
@@ -100,7 +105,7 @@ class Provider:
             detail=str(payload.get('sub_msg') or payload.get('msg') or '').strip()
             raise ValueError(detail[:120] or '接口暂未返回可用结果或尚无权限')
         return payload.get('data')
-    async def search(self,client,keyword,platform):
+    async def search(self,client,keyword,platform,keep_unpayable=False):
         data=await self.call(client,'supersearch' if platform=='淘宝' else 'jd_goods_search',{'keyword':quote(keyword),'min_id':1,'back':10})
         if not isinstance(data,list): raise ValueError('接口返回格式异常')
         rows=[normalize(r,platform) for r in data if isinstance(r,dict)]
@@ -114,7 +119,7 @@ class Provider:
                 first=re.search(re.escape(prefix)+r'\d+[a-z\d]*',title)
                 if model not in title or (first and first.group()!=model): return False
             return True
-        return [r for r in rows if r['item_id'] and not r['unpayable'] and matches(r)]
+        return [r for r in rows if r['item_id'] and (keep_unpayable or not r['unpayable']) and matches(r)]
     async def convert(self,client,item,tracking):
         if item['platform']=='京东':
             pid=self.config.get('JD_PID','')

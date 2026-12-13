@@ -64,7 +64,10 @@ def test_encrypted_reply_has_direct_links_no_handoff_and_deduplicates(tmp_path):
     from shadow_saver.app import create_app
     callback=TestClient(create_app(config(tmp_path),direct_reply=service.reply),base_url='https://shop.example.com')
     reply=send(callback,content='【淘宝】https://e.tb.cn/test')
-    assert 'https://s.click.taobao.com/own' in reply and '￥TEST￥' in reply
+    # Taobao gets a token (WeChat blocks its links); the message stays three lines and never
+    # mentions rebate, which is a later phase.
+    assert '￥TEST￥' in reply and reply.count('\n')==2
+    assert '返' not in reply
     assert '/open/' not in reply and '15分钟' not in reply
     assert send(callback,content='【淘宝】https://e.tb.cn/test')==reply
     assert converter.calls==1
@@ -76,7 +79,7 @@ def test_deadline_failure_and_missing_credentials_do_not_expose_errors(tmp_path)
     app=create_mobile_app(config(tmp_path),config={})
     message=IncomingMessage('gh','user','slow','link','https://e.tb.cn/test','taobao')
     service=DirectReplyService(CONFIG,app.state.db,'secret',converter=Slow(),timeout_seconds=.01)
-    assert '超时' in asyncio.run(service.reply(message))
+    assert '再发一次' in asyncio.run(service.reply(message))
     missing=DirectReplyService({},app.state.db,'secret')
     message=replace(message,msg_id='missing')
     assert '暂未开通' in asyncio.run(missing.reply(message))
@@ -103,7 +106,7 @@ def test_rate_limit_and_error_redaction(tmp_path):
         for i in range(12):
             msg=IncomingMessage('gh','user',str(i),'link','https://e.tb.cn/test','taobao')
             result=await service.reply(msg)
-            assert 'secret-test' not in result and '暂时无法' in result
+            assert 'secret-test' not in result and '没查到' in result
         result=await service.reply(replace(msg,msg_id='13'))
         assert '太频繁' in result
     asyncio.run(run());assert converter.calls==12
@@ -117,3 +120,87 @@ def test_jd_conversion_uses_same_item_conversion_result():
             assert result['url']=='https://u.jd.com/own'
             assert result['platform']=='jd' and result['token']==''
     asyncio.run(run())
+
+
+def test_cross_platform_comparison_switches_to_the_cheaper_same_item(tmp_path):
+    class Converter:
+        async def convert(self,content,platform):
+            return {'title':'小米移动电源 10000mAh 快充','url':'https://s.click.taobao.com/tb','token':'￥TB￥','platform':'taobao'}
+    class Provider:
+        def __init__(self): self.turned=[]
+        async def search(self,client,keyword,platform,keep_unpayable=False):
+            if platform=='淘宝':
+                return [{'item_id':'1','title':'小米移动电源10000mAh 快充','platform':'淘宝','shop':'小米官方旗舰店',
+                         'price':'82.45','coupon':'0.00','tier':'品牌官方','unpayable':False}]
+            return [{'item_id':'2','title':'小米移动电源 10000mAh 快充','platform':'京东','shop':'京东自营',
+                     'price':'69.00','coupon':'0.00','tier':'京东自营','unpayable':False}]
+        async def convert(self,client,item,tracking):
+            self.turned.append(item['item_id']);return 'https://u.jd.com/cheaper',''
+    provider=Provider()
+    app=create_mobile_app(config(tmp_path),config={})
+    service=DirectReplyService(CONFIG,app.state.db,'secret',converter=Converter(),provider=provider)
+    message=IncomingMessage('gh','user','cmp','link','https://e.tb.cn/test','taobao')
+    reply=asyncio.run(service.reply(message))
+    lines=reply.split('\n')
+    assert len(lines)==3
+    assert lines[0].startswith('小米移动电源 10000mAh 快充') and '京东自营' in lines[0]
+    assert '¥69.00' in lines[1] and '比淘宝低 ¥13.45' in lines[1]
+    assert lines[2]=='打开京东下单：https://u.jd.com/cheaper'
+    assert provider.turned==['2'] and '返' not in reply
+
+
+def test_comparison_keeps_the_own_link_when_nothing_matches(tmp_path):
+    class Converter:
+        async def convert(self,content,platform):
+            return {'title':'某款不存在的商品','url':'https://s.click.taobao.com/tb','token':'￥TB￥','platform':'taobao'}
+    class Provider:
+        async def search(self,client,keyword,platform,keep_unpayable=False): return []
+        async def convert(self,client,item,tracking): raise AssertionError('must not convert a non-match')
+    app=create_mobile_app(config(tmp_path),config={})
+    service=DirectReplyService(CONFIG,app.state.db,'secret',converter=Converter(),provider=Provider())
+    message=IncomingMessage('gh','user','nomatch','link','https://e.tb.cn/test','taobao')
+    reply=asyncio.run(service.reply(message))
+    assert len(reply.split('\n'))==3 and '复制后打开淘宝：￥TB￥' in reply
+
+
+def test_comparison_failure_degrades_to_no_comparison(tmp_path):
+    class Converter:
+        async def convert(self,content,platform):
+            return {'title':'某商品','url':'https://s.click.taobao.com/tb','token':'￥TB￥','platform':'taobao'}
+    class Provider:
+        async def search(self,*args,**kwargs): raise RuntimeError('upstream down')
+        async def convert(self,*args,**kwargs): raise AssertionError('unreachable')
+    app=create_mobile_app(config(tmp_path),config={})
+    service=DirectReplyService(CONFIG,app.state.db,'secret',converter=Converter(),provider=Provider())
+    message=IncomingMessage('gh','user','down','link','https://e.tb.cn/test','taobao')
+    reply=asyncio.run(service.reply(message))
+    assert 'upstream down' not in reply and '￥TB￥' in reply
+
+
+def test_product_name_searches_both_platforms_without_v3(tmp_path):
+    class Provider:
+        def __init__(self): self.queried=[]
+        async def search(self,client,keyword,platform,keep_unpayable=False):
+            self.queried.append((keyword,platform))
+            if platform=='淘宝':
+                return [{'item_id':'1','title':'小米移动电源10000mAh','platform':'淘宝','shop':'小米官方旗舰店',
+                         'price':'82.45','coupon':'0.00','tier':'品牌官方','unpayable':False}]
+            return [{'item_id':'2','title':'小米移动电源 10000mAh','platform':'京东','shop':'京东自营',
+                     'price':'62.00','coupon':'0.00','tier':'京东自营','unpayable':False}]
+        async def convert(self,client,item,tracking): return 'https://u.jd.com/name',''
+    provider=Provider()
+    app=create_mobile_app(config(tmp_path),config={})
+    # No V3 credentials: a product name still works because it never touches the clipboard API.
+    service=DirectReplyService({'JD_PID':'1_2_3'},app.state.db,'secret',provider=provider)
+    message=IncomingMessage('gh','user','name','text','小米充电宝10000mAh','text')
+    reply=asyncio.run(service.reply(message))
+    lines=reply.split('\n')
+    assert len(lines)==3 and '¥62.00' in lines[1] and lines[2]=='打开京东下单：https://u.jd.com/name'
+    assert provider.queried==[('小米充电宝10000mAh','淘宝'),('小米充电宝10000mAh','京东')]
+
+
+def test_unparsable_input_gets_a_one_line_hint(tmp_path):
+    app=create_mobile_app(config(tmp_path),config={})
+    service=DirectReplyService(CONFIG,app.state.db,'secret',provider=None)
+    message=IncomingMessage('gh','user','hint','text','?','text')
+    assert '商品名' in asyncio.run(service.reply(message))
