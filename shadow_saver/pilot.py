@@ -47,12 +47,17 @@ def normalize(row, platform):
     unavailable=coupon > 0 and (start>now or (end>0 and end<now))
     condition=str(row.get('couponinfo') or row.get('couponexplain') or '')
     conditional=any(x in condition for x in ('88VIP','会员','首单','新客','PLUS'))
-    commission=money(row.get('commission') if platform=='京东' else row.get('tkmoney'))
+    raw_commission=row.get('commission') if platform=='京东' else row.get('tkmoney')
+    commission=money(raw_commission)
+    # A listed commission too small to pay out a single cent is not a usable rebate;
+    # a missing field must not hide a product.
+    unpayable=raw_commission is not None and str(raw_commission).strip()!='' and cents(commission*Decimal('.20'))=='0.00'
     return {'item_id':str(row.get('itemid') or ''),'title':str(row.get('goodsname') or row.get('itemtitle') or ''),
             'platform':platform,'shop':str(row.get('shopname') or ''),'price':cents(price) if price>0 and not unavailable else None,
             'coupon':cents(coupon),'condition':condition[:300], 'conditional':conditional,
             'unavailable':unavailable,'rebate':cents(commission*Decimal('.20')) if not unavailable else '0.00',
-            'commission':cents(commission),'coupon_url':str(row.get('couponurl') or '') if not unavailable else ''}
+            'commission':cents(commission),'coupon_url':str(row.get('couponurl') or '') if not unavailable else '',
+            'unpayable':unpayable}
 
 
 class TitleParser(HTMLParser):
@@ -90,7 +95,10 @@ class Provider:
         params={'apikey':self.config.get('HAODANKU_API_KEY',''),**params}
         response=await (client.post('https://v3.api.haodanku.com/'+endpoint,data=params) if post else client.get('https://v3.api.haodanku.com/'+endpoint,params=params))
         response.raise_for_status(); payload=response.json()
-        if str(payload.get('code')) not in ('1','200'): raise ValueError('接口暂未返回可用结果或尚无权限')
+        if str(payload.get('code')) not in ('1','200'):
+            # Surface the upstream reason (e.g. an expired authorization) instead of a generic failure.
+            detail=str(payload.get('sub_msg') or payload.get('msg') or '').strip()
+            raise ValueError(detail[:120] or '接口暂未返回可用结果或尚无权限')
         return payload.get('data')
     async def search(self,client,keyword,platform):
         data=await self.call(client,'supersearch' if platform=='淘宝' else 'jd_goods_search',{'keyword':quote(keyword),'min_id':1,'back':10})
@@ -106,7 +114,7 @@ class Provider:
                 first=re.search(re.escape(prefix)+r'\d+[a-z\d]*',title)
                 if model not in title or (first and first.group()!=model): return False
             return True
-        return [r for r in rows if r['item_id'] and matches(r)]
+        return [r for r in rows if r['item_id'] and not r['unpayable'] and matches(r)]
     async def convert(self,client,item,tracking):
         if item['platform']=='京东':
             pid=self.config.get('JD_PID','')
@@ -182,17 +190,23 @@ def create_pilot_app(database_path=None,config=None,provider=None,public_base_ur
                     raise HTTPException(400,str(error) if isinstance(error,ValueError) else '商品页面暂不可读，请补充商品名称')
             elif len(raw)>120: raise HTTPException(400,'商品名称请控制在120字内')
             results=await asyncio.gather(*(provider.search(client,keyword,p) for p in ('淘宝','京东')),return_exceptions=True)
-        items=[]; platforms=[]
+        items=[]; platforms=[]; seen=set()
         for p,result in zip(('淘宝','京东'),results):
-            if isinstance(result,BaseException): platforms.append({'platform':p,'error':'查询暂不可用，请稍后重试（可能涉及接口权限或额度）'})
+            if isinstance(result,BaseException):
+                reason=str(result) if isinstance(result,ValueError) and str(result) else '查询暂不可用，请稍后重试（可能涉及接口权限或额度）'
+                platforms.append({'platform':p,'error':reason[:160]})
             else:
+                kept=0
                 for row in result:
-                    row['id']=secrets.token_hex(8); items.append(row)
-                platforms.append({'platform':p,'count':len(result)})
+                    # Same title and price on one platform is the same offer listed twice.
+                    key=(p,row['title'],row['price'])
+                    if key in seen: continue
+                    seen.add(key); row['id']=secrets.token_hex(8); items.append(row); kept+=1
+                platforms.append({'platform':p,'count':kept})
         items.sort(key=lambda x: (x['price'] is None,x['conditional'],money(x['price']) if x['price'] else Decimal('Infinity')))
         sid=secrets.token_hex(16)
         with db() as c: c.execute('INSERT INTO searches VALUES (?,?,?)',(sid,request.state.owner,json.dumps(items,ensure_ascii=False)))
-        public=[{k:v for k,v in i.items() if k not in ('item_id','coupon_url')} for i in items]
+        public=[{k:v for k,v in i.items() if k not in ('item_id','coupon_url','unpayable')} for i in items]
         return {'id':sid,'keyword':keyword,'platforms':platforms,'items':public}
     @app.post('/api/promotions')
     async def promote(request:Request):

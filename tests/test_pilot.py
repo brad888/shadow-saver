@@ -82,3 +82,52 @@ def test_upgrade_model_is_excluded_even_when_old_model_in_ad_copy():
 def test_pilot_rejects_unexpected_host(tmp_path):
     with TestClient(create_pilot_app(str(tmp_path/'host.db'),{}),base_url='http://evil.test') as client:
         assert client.get('/').status_code==400
+
+
+def test_zero_commission_and_duplicate_offers_are_hidden(tmp_path):
+    from shadow_saver.pilot import Provider
+    class SampleProvider(Provider):
+        async def call(self,*args,**kwargs):
+            return [
+                {'itemid':'a','goodsname':'充电宝 10000','itemprice':'99','commission':'0'},
+                {'itemid':'b','goodsname':'充电宝 20000','itemprice':'129','commission':'12.9'},
+                {'itemid':'c','goodsname':'充电宝 20000','itemprice':'129','commission':'12.9'},
+                {'itemid':'d','goodsname':'充电宝 30000','itemprice':'199'},
+            ]
+    app=create_pilot_app(str(tmp_path/'zero.db'),{'HAODANKU_API_KEY':'test'},SampleProvider({'HAODANKU_API_KEY':'test'}))
+    with TestClient(app) as client:
+        data=client.post('/api/search',json={'query':'充电宝'}).json()
+    jd=[i['title'] for i in data['items'] if i['platform']=='京东']
+    # An explicit zero commission cannot pay a rebate, and the repeated offer is the same listing.
+    assert jd==['充电宝 20000','充电宝 30000']
+    assert data['platforms'][1]['count']==2
+    # A missing commission field must not hide a product.
+    assert '充电宝 10000' in [i['title'] for i in data['items'] if i['platform']=='淘宝']
+    assert all('unpayable' not in i for i in data['items'])
+
+
+def test_commission_below_one_cent_rebate_is_also_hidden(tmp_path):
+    from shadow_saver.pilot import Provider
+    class SampleProvider(Provider):
+        async def call(self,*args,**kwargs):
+            return [{'itemid':'a','goodsname':'保温杯','itemprice':'89','tkmoney':'0.01'},
+                    {'itemid':'b','goodsname':'保温杯 500ml','itemprice':'89','tkmoney':'0.03'}]
+    app=create_pilot_app(str(tmp_path/'cent.db'),{'HAODANKU_API_KEY':'test'},SampleProvider({'HAODANKU_API_KEY':'test'}))
+    with TestClient(app) as client:
+        data=client.post('/api/search',json={'query':'保温杯'}).json()
+    assert [i['title'] for i in data['items'] if i['platform']=='淘宝']==['保温杯 500ml']
+
+
+def test_upstream_reason_is_surfaced_without_leaking_key():
+    import asyncio, httpx
+    from shadow_saver.pilot import Provider
+    def handler(request):
+        return httpx.Response(200,json={'code':500,'msg':'数据异常',
+            'sub_msg':'京东账号授权已过期，请前往好单库后台授权并绑定京东账号！','data':[]})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(ValueError) as error:
+                await Provider({'HAODANKU_API_KEY':'sk-secret'}).call(client,'jd_goods_search',{})
+            return str(error.value)
+    message=asyncio.run(run())
+    assert '授权已过期' in message and 'sk-secret' not in message
