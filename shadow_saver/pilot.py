@@ -156,7 +156,11 @@ def create_pilot_app(database_path=None,config=None,provider=None,public_base_ur
     app=FastAPI(docs_url=None,redoc_url=None); app.state.db=db; app.state.ledger=ledger
     app.state.require_login=False
     app.state.session_valid=lambda owner: False
-    app.add_middleware(TrustedHostMiddleware,allowed_hosts=['127.0.0.1','localhost','testserver']+([urlparse(public_base_url).hostname] if public_base_url else []))
+    # Free tunnels rotate their hostname on every reconnect; accepting the tunnel domains means a
+    # rotated address still reaches the service instead of failing the host check.
+    tunnel_hosts=('*.serveousercontent.com','*.trycloudflare.com','*.lhr.life','*.ngrok-free.app',
+                  '*.cpolar.cn','*.cpolar.top','*.natappfree.cc')
+    app.add_middleware(TrustedHostMiddleware,allowed_hosts=['127.0.0.1','localhost','testserver']+([urlparse(public_base_url).hostname] if public_base_url else [])+list(tunnel_hosts))
     @app.middleware('http')
     async def visitor(request,call_next):
         identity=request.cookies.get('pilot_visitor','')
