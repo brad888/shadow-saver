@@ -111,14 +111,23 @@ class DirectReplyService:
                 return '淘宝链接暂未开通解析，把商品名发我，我帮你查同款最低价。'
             # A JD share link opens without any credential: follow the redirect, read the listing
             # title, then reuse the same cross-platform comparison as a typed product name.
-            try: keyword=await asyncio.wait_for(self._link_title(content),timeout=1.6)
+            try: keyword=await asyncio.wait_for(self._link_title(content),timeout=2.1)
             except Exception: return '这个链接打不开，把商品名发我。'
             search_query=query_for(keyword); budget=2.8
         owner=hmac.new(self.secret.encode(),incoming.from_user.encode(),hashlib.sha256).hexdigest()
         key=hashlib.sha256((owner+':'+incoming.msg_id).encode()).hexdigest();now=int(time.time())
         with self.db() as c:
             existing=c.execute('SELECT reply FROM direct_replies WHERE id=?',(key,)).fetchone()
-            if existing: return existing['reply'] or '这条链接正在处理，请稍后再试。'
+            if existing and existing['reply']: return existing['reply']
+            if existing:
+                # WeChat retries the same message once its five second window expires; wait briefly
+                # so the retry can hand back the answer the first attempt is still computing.
+                for _ in range(10):
+                    await asyncio.sleep(0.2)
+                    with self.db() as c:
+                        waiting=c.execute('SELECT reply FROM direct_replies WHERE id=?',(key,)).fetchone()
+                    if waiting and waiting['reply']: return waiting['reply']
+                return '这条链接正在处理，请稍后再试。'
             c.execute('DELETE FROM direct_replies WHERE created<?',(now-86400,))
             c.execute('DELETE FROM direct_limits WHERE window<?',(now//60-2,))
             count=c.execute('''INSERT INTO direct_limits VALUES (?,?,1) ON CONFLICT(owner,window)
